@@ -3,15 +3,52 @@ plugins { id 'com.android.application' }
 android {
     namespace 'com.cutinternet'
     compileSdk 35
+    ndkVersion '27.2.12479018'
     defaultConfig {
         applicationId 'com.cutinternet'
         minSdk 24
         targetSdk 35
-        versionCode 1
-        versionName '1.0'
+        versionCode 2
+        versionName '1.1'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
 }
+
+// ---- Rust packet loop (rust/) -> libcutnet.so for each phone CPU type ----
+def rustDir = rootProject.file('rust')
+def rustOut = layout.buildDirectory.dir('rustJniLibs')
+def rustTargets = [
+    'arm64-v8a'  : ['aarch64-linux-android', 'aarch64-linux-android24-clang'],
+    'armeabi-v7a': ['armv7-linux-androideabi', 'armv7a-linux-androideabi24-clang'],
+    'x86_64'     : ['x86_64-linux-android', 'x86_64-linux-android24-clang'],
+]
+
+def buildRust = tasks.register('buildRust') {
+    inputs.dir(new File(rustDir, 'src'))
+    inputs.file(new File(rustDir, 'Cargo.toml'))
+    outputs.dir(rustOut)
+    doLast {
+        def prebuilt = new File(android.ndkDirectory, 'toolchains/llvm/prebuilt').listFiles()[0]
+        rustTargets.each { abi, t ->
+            def (triple, clang) = t
+            def key = triple.toUpperCase().replace('-', '_')
+            project.exec {
+                workingDir rustDir
+                environment "CARGO_TARGET_${key}_LINKER", new File(prebuilt, "bin/$clang").path
+                // 16 KB pages, required on newer Android phones
+                environment "CARGO_TARGET_${key}_RUSTFLAGS", '-C link-arg=-Wl,-z,max-page-size=16384'
+                commandLine 'cargo', 'build', '--release', '--target', triple
+            }
+            project.copy {
+                from new File(rustDir, "target/$triple/release/libcutnet.so")
+                into rustOut.get().dir(abi)
+            }
+        }
+    }
+}
+
+android.sourceSets.main.jniLibs.srcDir(rustOut)
+tasks.named('preBuild') { dependsOn buildRust }

@@ -17,8 +17,13 @@ A tiny Android app that cuts the internet for the apps you choose. No root neede
 ## How it works
 
 It uses Android's VPN feature, but nothing is sent anywhere: only the ticked apps
-are routed into a local "VPN" that throws their traffic away. All other apps use
-your normal Wi-Fi or mobile data as usual.
+are routed into a local "VPN". All other apps use your normal Wi-Fi or mobile data
+as usual.
+
+Every connection a blocked app tries is refused instantly (web connections get a
+"refused", website lookups get "no such site"), so the app gives up right away
+instead of hanging. That part is a small Rust library (`rust/`) that sleeps until
+a blocked app sends something, so it uses almost no battery, CPU or RAM.
 
 Notes:
 - Android allows only one VPN at a time, so it can't run alongside another VPN app.
@@ -27,6 +32,11 @@ Notes:
 
 ## Build
 
+Needs the Android SDK + NDK and Rust with the Android targets:
+
 ```
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 ./gradlew assembleDebug
 ```
+
+Rust tests: `cd rust && cargo test`

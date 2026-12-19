@@ -12,12 +12,15 @@ import java.util.Set;
  * A local "VPN" that captures only the traffic of the blocked apps and never
  * forwards it anywhere, so those apps have no internet. Every other app is
  * left out of the VPN and keeps its normal connection. Nothing leaves the phone.
+ * The Rust packet loop ({@link Native}) refuses each blocked connection at once,
+ * so apps give up immediately instead of waiting for a timeout.
  */
 public class BlockVpnService extends VpnService {
     static final String ACTION_STOP = "com.cutinternet.STOP";
     static volatile boolean running;
 
-    private ParcelFileDescriptor tun;
+    /** Closing this tells the current packet loop to finish. */
+    private ParcelFileDescriptor stopSignal;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -31,6 +34,7 @@ public class BlockVpnService extends VpnService {
                 .setSession("Cut Internet")
                 .addAddress("10.111.222.1", 32)
                 .addAddress("fd00:1:2:3::1", 128)
+                .addDnsServer("10.111.222.2")
                 .addRoute("0.0.0.0", 0)
                 .addRoute("::", 0);
 
@@ -50,29 +54,51 @@ public class BlockVpnService extends VpnService {
             return START_NOT_STICKY;
         }
 
-        ParcelFileDescriptor newTun = b.establish();
-        if (newTun == null) { // VPN permission not granted
+        ParcelFileDescriptor tun = b.establish();
+        if (tun == null) { // VPN permission not granted
             shutdown();
             return START_NOT_STICKY;
         }
-        // Packets written to the tunnel are never read: they are simply dropped.
-        closeTun();
-        tun = newTun;
+
+        ParcelFileDescriptor[] pipe;
+        try {
+            pipe = ParcelFileDescriptor.createPipe();
+        } catch (IOException e) {
+            close(tun);
+            shutdown();
+            return START_NOT_STICKY;
+        }
+        stopWorker();
+        stopSignal = pipe[1];
+        ParcelFileDescriptor stopRead = pipe[0];
+        new Thread(() -> {
+            try {
+                Native.run(tun.getFd(), stopRead.getFd());
+            } finally {
+                close(tun);
+                close(stopRead);
+            }
+        }, "cut-internet").start();
+
         running = true;
         return START_STICKY;
     }
 
-    private void closeTun() {
-        if (tun != null) {
-            try { tun.close(); } catch (IOException ignored) { }
-            tun = null;
-        }
+    private void stopWorker() {
+        close(stopSignal);
+        stopSignal = null;
     }
 
     private void shutdown() {
-        closeTun();
+        stopWorker();
         running = false;
         stopSelf();
+    }
+
+    private static void close(ParcelFileDescriptor fd) {
+        if (fd != null) {
+            try { fd.close(); } catch (IOException ignored) { }
+        }
     }
 
     @Override
@@ -82,7 +108,7 @@ public class BlockVpnService extends VpnService {
 
     @Override
     public void onDestroy() {
-        closeTun();
+        stopWorker();
         running = false;
         super.onDestroy();
     }
