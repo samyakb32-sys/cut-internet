@@ -2,10 +2,18 @@ package com.cutinternet;
 
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
 import android.net.VpnService;
+import android.os.Build;
 import android.os.ParcelFileDescriptor;
+import android.os.Process;
+import android.system.ErrnoException;
+import android.system.Os;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.util.Arrays;
 import java.util.Set;
 
 /**
@@ -71,17 +79,48 @@ public class BlockVpnService extends VpnService {
         stopWorker();
         stopSignal = pipe[1];
         ParcelFileDescriptor stopRead = pipe[0];
-        new Thread(() -> {
-            try {
-                Native.run(tun.getFd(), stopRead.getFd());
-            } finally {
-                close(tun);
-                close(stopRead);
-            }
-        }, "cut-internet").start();
+        new Thread(() -> refuseAll(tun, stopRead), "cut-internet").start();
 
+        if (Prefs.mode(this).isEmpty()) Prefs.setMode(this, Prefs.MODE_MANUAL); // e.g. Always-on VPN
         running = true;
+        Notifier.show(this, added);
         return START_STICKY;
+    }
+
+    /** Runs the Rust loop, counting each refused connection attempt per app. */
+    private void refuseAll(ParcelFileDescriptor tun, ParcelFileDescriptor stopRead) {
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        byte[] buf = new byte[65535 + Native.HDR];
+        try {
+            while (true) {
+                int n = Native.next(tun.getFd(), stopRead.getFd(), buf);
+                if (n < 0) break;
+                // Find the app while its connection still exists, then refuse it.
+                if (Build.VERSION.SDK_INT >= 29) count(cm, buf);
+                try {
+                    Os.write(tun.getFileDescriptor(), buf, Native.HDR, n - Native.HDR);
+                } catch (ErrnoException | java.io.InterruptedIOException ignored) { }
+            }
+        } finally {
+            close(tun);
+            close(stopRead);
+        }
+    }
+
+    @android.annotation.TargetApi(29)
+    private static void count(ConnectivityManager cm, byte[] h) {
+        try {
+            int len = h[1] == 6 ? 16 : 4;
+            InetAddress app = InetAddress.getByAddress(Arrays.copyOfRange(h, 6, 6 + len));
+            InetAddress remote = InetAddress.getByAddress(Arrays.copyOfRange(h, 22, 22 + len));
+            int appPort = ((h[2] & 0xFF) << 8) | (h[3] & 0xFF);
+            int remotePort = ((h[4] & 0xFF) << 8) | (h[5] & 0xFF);
+            int uid = cm.getConnectionOwnerUid(h[0],
+                    new InetSocketAddress(app, appPort), new InetSocketAddress(remote, remotePort));
+            if (uid != Process.INVALID_UID) Stats.add(uid);
+        } catch (Exception ignored) {
+            // can't tell which app it was; it is still refused
+        }
     }
 
     private void stopWorker() {
@@ -92,6 +131,7 @@ public class BlockVpnService extends VpnService {
     private void shutdown() {
         stopWorker();
         running = false;
+        Notifier.cancel(this);
         stopSelf();
     }
 
@@ -102,7 +142,8 @@ public class BlockVpnService extends VpnService {
     }
 
     @Override
-    public void onRevoke() { // another VPN took over, or the user turned it off
+    public void onRevoke() { // another VPN took over, or the user turned it off in Settings
+        Prefs.setMode(this, "");
         shutdown();
     }
 
@@ -110,6 +151,7 @@ public class BlockVpnService extends VpnService {
     public void onDestroy() {
         stopWorker();
         running = false;
+        Notifier.cancel(this);
         super.onDestroy();
     }
 }

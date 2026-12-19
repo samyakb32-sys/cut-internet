@@ -14,6 +14,14 @@ A tiny Android app that cuts the internet for the apps you choose. No root neede
 3. Ticking or unticking an app while it's on takes effect right away.
 4. Press **STOP BLOCKING** to give everything its internet back.
 
+More:
+- **Timer**: block the ticked apps for 15 minutes to 8 hours; internet comes back by itself.
+- **Schedule**: block every day between two times (e.g. 22:00 to 07:00). Keeps working after a restart.
+- **Notification**: while blocking is on, a notification shows it, with a **Stop** button.
+- **Tries blocked**: each blocked app shows how many times it tried to go online (Android 10+, counted since blocking started).
+- **PIN**: when set, the PIN is needed to open the app and to stop blocking from the notification.
+  It can't stop someone from turning the VPN off in Android Settings or uninstalling the app.
+
 ## How it works
 
 It uses Android's VPN feature, but nothing is sent anywhere: only the ticked apps

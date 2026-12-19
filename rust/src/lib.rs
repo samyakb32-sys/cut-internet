@@ -6,11 +6,17 @@
 //!  - DNS (UDP 53) -> "no such domain"
 //!  - other UDP    -> ICMP "port unreachable"
 //!
-//! No dependencies, no allocations per idle wake-up: the thread sleeps in
-//! poll() until a packet arrives or Java closes the stop pipe.
+//! New connection attempts (a TCP SYN, or a UDP datagram) are handed back to
+//! Java before they are refused, so Java can find out which app made them and
+//! count it. The thread sleeps in poll() until a packet arrives or Java closes
+//! the stop pipe: nothing runs while the blocked apps are quiet.
 
 use std::ffi::c_void;
-use std::os::raw::{c_int, c_short};
+use std::os::raw::{c_int, c_short, c_ulong};
+
+use jni::objects::{JByteArray, JClass};
+use jni::sys::jint;
+use jni::JNIEnv;
 
 #[repr(C)]
 struct PollFd {
@@ -20,7 +26,7 @@ struct PollFd {
 }
 
 extern "C" {
-    fn poll(fds: *mut PollFd, n: std::os::raw::c_ulong, timeout: c_int) -> c_int;
+    fn poll(fds: *mut PollFd, n: c_ulong, timeout: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
 }
@@ -37,44 +43,98 @@ const UDP: u8 = 17;
 const ICMP: u8 = 1;
 const ICMP6: u8 = 58;
 
-/// `Native.run(int tunFd, int stopFd)`: returns when stopFd's writer is closed
-/// or the tunnel goes away. Java owns and closes both fds afterwards.
+/// Size of the attempt header put before the reply in `out`:
+/// [0] protocol, [1] IP version, [2..4] app port, [4..6] remote port,
+/// [6..22] app address, [22..38] remote address (IPv4 uses the first 4 bytes).
+const HDR: usize = 38;
+
+/// `int Native.next(int tunFd, int stopFd, byte[] out)`
+///
+/// Refuses packets until it meets a new connection attempt. It then fills `out`
+/// with the attempt header followed by the refusal packet, and returns the
+/// number of bytes used; Java looks up the app, then writes `out[38..n]` to
+/// the tunnel. Returns -1 once the stop pipe is closed or the tunnel is gone.
 #[no_mangle]
-pub extern "system" fn Java_com_cutinternet_Native_run(
-    _env: *mut c_void,
-    _class: *mut c_void,
-    tun: c_int,
-    stop: c_int,
-) {
+pub extern "system" fn Java_com_cutinternet_Native_next(
+    env: JNIEnv,
+    _class: JClass,
+    tun: jint,
+    stop: jint,
+    out: JByteArray,
+) -> jint {
+    let cap = match env.get_array_length(&out) {
+        Ok(n) => n as usize,
+        Err(_) => return -1,
+    };
     let mut fds = [
         PollFd { fd: tun, events: POLLIN, revents: 0 },
         PollFd { fd: stop, events: POLLIN, revents: 0 },
     ];
-    let mut buf = vec![0u8; 32767];
-    let mut out = Vec::with_capacity(1500);
+    let mut buf = vec![0u8; 65535];
+    let mut rep = Vec::with_capacity(1500);
     loop {
-        let r = unsafe { poll(fds.as_mut_ptr(), 2, -1) };
-        if r < 0 {
-            if errno() == EINTR { continue; }
-            return;
-        }
-        if fds[1].revents != 0 { return; } // stop requested
-        if fds[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 { return; }
-        if fds[0].revents & POLLIN == 0 { continue; }
-
         // Drain everything that is waiting.
         loop {
             let n = unsafe { read(tun, buf.as_mut_ptr() as *mut c_void, buf.len()) };
             if n <= 0 {
-                if n < 0 && !matches!(errno(), EAGAIN | EINTR) { return; }
+                if n < 0 && !matches!(errno(), EAGAIN | EINTR) { return -1; }
                 break;
             }
-            out.clear();
-            if reply(&buf[..n as usize], &mut out) {
-                unsafe { write(tun, out.as_ptr() as *const c_void, out.len()) };
+            let pkt = &buf[..n as usize];
+            rep.clear();
+            if !reply(pkt, &mut rep) { continue; }
+            match attempt(pkt) {
+                Some(h) if HDR + rep.len() <= cap => {
+                    let mut msg = Vec::with_capacity(HDR + rep.len());
+                    msg.extend_from_slice(&h);
+                    msg.extend_from_slice(&rep);
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(msg.as_ptr() as *const i8, msg.len())
+                    };
+                    if env.set_byte_array_region(&out, 0, bytes).is_err() { return -1; }
+                    return msg.len() as jint;
+                }
+                _ => unsafe {
+                    write(tun, rep.as_ptr() as *const c_void, rep.len());
+                },
             }
         }
+
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        let r = unsafe { poll(fds.as_mut_ptr(), 2, -1) };
+        if r < 0 {
+            if errno() == EINTR { continue; }
+            return -1;
+        }
+        if fds[1].revents != 0 { return -1; } // stop requested
+        if fds[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 { return -1; }
     }
+}
+
+/// The attempt header for a new connection attempt (TCP SYN or any UDP), else None.
+fn attempt(p: &[u8]) -> Option<[u8; HDR]> {
+    let (v6, proto, off, src, dst) = match p.first()? >> 4 {
+        4 => {
+            let ihl = ((p[0] & 0xF) as usize) * 4;
+            (false, *p.get(9)?, ihl, p.get(12..16)?, p.get(16..20)?)
+        }
+        6 => (true, *p.get(6)?, 40, p.get(8..24)?, p.get(24..40)?),
+        _ => return None,
+    };
+    let ports = p.get(off..off + 4)?;
+    match proto {
+        TCP if *p.get(off + 13)? & 0x12 == 0x02 => {} // SYN without ACK
+        UDP => {}
+        _ => return None,
+    }
+    let mut h = [0u8; HDR];
+    h[0] = proto;
+    h[1] = if v6 { 6 } else { 4 };
+    h[2..6].copy_from_slice(ports);
+    h[6..6 + src.len()].copy_from_slice(src);
+    h[22..22 + dst.len()].copy_from_slice(dst);
+    Some(h)
 }
 
 fn errno() -> i32 {
@@ -312,6 +372,25 @@ mod tests {
         assert_eq!(out[9], ICMP);
         assert_eq!((out[20], out[21]), (3, 3));
         assert!(valid(&out[20..]));
+    }
+
+    #[test]
+    fn syn_is_an_attempt_but_ack_is_not() {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45; p[3] = 40; p[9] = TCP; p[32] = 0x50;
+        p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        p[16..20].copy_from_slice(&[1, 2, 3, 4]);
+        p[20..22].copy_from_slice(&40000u16.to_be_bytes());
+        p[22..24].copy_from_slice(&443u16.to_be_bytes());
+        p[33] = 0x02;
+        let h = attempt(&p).unwrap();
+        assert_eq!((h[0], h[1]), (TCP, 4));
+        assert_eq!(u16at(&h, 2), 40000);
+        assert_eq!(u16at(&h, 4), 443);
+        assert_eq!(&h[6..10], &[10, 0, 0, 1]);
+        assert_eq!(&h[22..26], &[1, 2, 3, 4]);
+        p[33] = 0x12;
+        assert!(attempt(&p).is_none());
     }
 
     #[test]
