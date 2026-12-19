@@ -9,18 +9,37 @@ A tiny Android app that cuts the internet for the apps you choose. No root neede
 
 ## Use
 
-1. Open **Cut Internet**, tick the apps that should lose internet (use the search box).
+1. Open **Cut Internet** and tap an app (use the search box) to choose:
+   - **Cut internet**: the app gets no internet at all (tag **CUT**).
+   - **Block ads only** (Android 10+): the app works normally, but its ads can't load (tag **NO ADS**).
+   - **Normal internet**: leave it alone.
 2. Press **START BLOCKING** and accept the VPN request (first time only).
-3. Ticking or unticking an app while it's on takes effect right away.
+3. Changing an app while it's on takes effect right away.
 4. Press **STOP BLOCKING** to give everything its internet back.
 
 More:
 - **Timer**: block the ticked apps for 15 minutes to 8 hours; internet comes back by itself.
 - **Schedule**: block every day between two times (e.g. 22:00 to 07:00). Keeps working after a restart.
 - **Notification**: while blocking is on, a notification shows it, with a **Stop** button.
-- **Tries blocked**: each blocked app shows how many times it tried to go online (Android 10+, counted since blocking started).
+- **Tries blocked**: each cut app shows how many times it tried to go online (Android 10+, counted since blocking started).
+- **Ads stopped**: each "Block ads only" app shows how many times it tried to load an ad.
 - **PIN**: when set, the PIN is needed to open the app and to stop blocking from the notification.
   It can't stop someone from turning the VPN off in Android Settings or uninstalling the app.
+
+## Ad blocking: what to expect
+
+- It blocks the servers of the ad networks that apps build in (Google AdMob, AppLovin,
+  Unity Ads, ironSource, Meta, Pangle, Vungle, InMobi and more, see `rust/src/ads.rs`).
+  This is what video players, games and most free apps use.
+- It can't block ads that come from the same servers as the app's content, e.g.
+  YouTube or Instagram ads.
+- Some apps show "ad failed to load" and still won't let you continue. Then use
+  **Cut internet** for that app instead, if it doesn't need the internet.
+- Name lookups ("DNS") of these apps are sent to your network's DNS servers (or to
+  Google/Cloudflare DNS if the network doesn't give any). If Private DNS is set to a
+  provider in Android settings, ad blocking may not work.
+- An app's ad count goes up each time it asks for an ad server's address. Android
+  remembers answers for a short time, so it's a rough count.
 
 ## How it works
 
@@ -28,10 +47,13 @@ It uses Android's VPN feature, but nothing is sent anywhere: only the ticked app
 are routed into a local "VPN". All other apps use your normal Wi-Fi or mobile data
 as usual.
 
-Every connection a blocked app tries is refused instantly (web connections get a
-"refused", website lookups get "no such site"), so the app gives up right away
-instead of hanging. That part is a small Rust library (`rust/`) that sleeps until
-a blocked app sends something, so it uses almost no battery, CPU or RAM.
+The traffic of the chosen apps is handled by a small Rust engine (`rust/`) that
+sleeps until one of them sends something:
+- **Cut** apps: every connection is refused instantly (web connections get
+  "refused", website lookups get "no such site"), so the app gives up right away.
+- **Block ads only** apps: lookups of ad servers get "no such site"; everything
+  else is passed on to the internet (by [ipstack](https://crates.io/crates/ipstack),
+  a small TCP/IP stack). Only these apps' traffic goes through it.
 
 Notes:
 - Android allows only one VPN at a time, so it can't run alongside another VPN app.
@@ -48,3 +70,7 @@ rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-and
 ```
 
 Rust tests: `cd rust && cargo test`
+
+End-to-end test of the engine on Linux (root; a tun device stands in for the
+VPN): `rust/tests/linux-tunnel-test.sh`, or `VIA_JNI=1 rust/tests/linux-tunnel-test.sh`
+to also run its calls into Java through a JVM.

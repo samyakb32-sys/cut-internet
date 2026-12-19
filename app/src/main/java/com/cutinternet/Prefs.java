@@ -24,6 +24,25 @@ final class Prefs {
         sp(c).edit().putStringSet("blocked", new HashSet<>(pkgs)).apply();
     }
 
+    /** Apps that only have their ads blocked. */
+    static Set<String> ads(Context c) {
+        return new HashSet<>(sp(c).getStringSet("ads", new HashSet<>()));
+    }
+
+    static void setAds(Context c, Set<String> pkgs) {
+        sp(c).edit().putStringSet("ads", new HashSet<>(pkgs)).apply();
+    }
+
+    /** Ad blocking needs Android 10 to tell apps apart. */
+    static boolean adBlockSupported() {
+        return android.os.Build.VERSION.SDK_INT >= 29;
+    }
+
+    /** True if any app is set to be cut or (where supported) to have ads blocked. */
+    static boolean anyApps(Context c) {
+        return !blocked(c).isEmpty() || (adBlockSupported() && !ads(c).isEmpty());
+    }
+
     static String mode(Context c) { return sp(c).getString("mode", ""); }
 
     static void setMode(Context c, String m) { sp(c).edit().putString("mode", m).apply(); }

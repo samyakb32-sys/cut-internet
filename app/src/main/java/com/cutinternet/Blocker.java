@@ -8,9 +8,9 @@ import android.net.VpnService;
 final class Blocker {
     private Blocker() { }
 
-    /** False if the VPN permission is missing or no app is ticked. */
+    /** False if the VPN permission is missing or no app is chosen. */
     static boolean start(Context c, String mode) {
-        if (VpnService.prepare(c) != null || Prefs.blocked(c).isEmpty()) return false;
+        if (VpnService.prepare(c) != null || !Prefs.anyApps(c)) return false;
         if (!BlockVpnService.running) Stats.clear();
         Prefs.setMode(c, mode);
         if (!Prefs.MODE_TIMER.equals(mode)) Prefs.setTimerEnd(c, 0);
@@ -39,10 +39,10 @@ final class Blocker {
         }
     }
 
-    /** Re-applies the list of ticked apps if blocking is on. */
+    /** Re-applies the chosen apps if blocking is on. */
     static void refreshApps(Context c) {
         if (!BlockVpnService.running) return;
-        if (Prefs.blocked(c).isEmpty()) {
+        if (!Prefs.anyApps(c)) {
             stop(c);
         } else {
             c.startService(new Intent(c, BlockVpnService.class));

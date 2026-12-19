@@ -2,21 +2,34 @@ package com.cutinternet;
 
 import android.util.SparseIntArray;
 
-/** Blocked connection attempts per app (by Linux user id), since blocking started. */
+/** Counts per app (by Linux user id) since blocking started. */
 final class Stats {
-    private static final SparseIntArray counts = new SparseIntArray();
+    private static final SparseIntArray tries = new SparseIntArray();
+    private static final SparseIntArray ads = new SparseIntArray();
+    private static int adsTotal;
 
     private Stats() { }
 
-    static synchronized void add(int uid) {
-        counts.put(uid, counts.get(uid) + 1);
+    /** A cut app tried to go online. */
+    static synchronized void addTry(int uid) {
+        tries.put(uid, tries.get(uid) + 1);
     }
 
-    static synchronized int get(int uid) {
-        return counts.get(uid);
+    /** An app tried to load an ad (uid -1: couldn't tell which app). */
+    static synchronized void addAd(int uid) {
+        ads.put(uid, ads.get(uid) + 1);
+        adsTotal++;
     }
+
+    static synchronized int tries(int uid) { return tries.get(uid); }
+
+    static synchronized int ads(int uid) { return ads.get(uid); }
+
+    static synchronized int adsTotal() { return adsTotal; }
 
     static synchronized void clear() {
-        counts.clear();
+        tries.clear();
+        ads.clear();
+        adsTotal = 0;
     }
 }

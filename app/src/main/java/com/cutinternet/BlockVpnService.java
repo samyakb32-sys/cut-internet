@@ -3,32 +3,29 @@ package com.cutinternet;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
 import android.net.VpnService;
-import android.os.Build;
 import android.os.ParcelFileDescriptor;
-import android.os.Process;
-import android.system.ErrnoException;
-import android.system.Os;
 
 import java.io.IOException;
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
-import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Set;
 
 /**
- * A local "VPN" that captures only the traffic of the blocked apps and never
- * forwards it anywhere, so those apps have no internet. Every other app is
- * left out of the VPN and keeps its normal connection. Nothing leaves the phone.
- * The Rust packet loop ({@link Native}) refuses each blocked connection at once,
- * so apps give up immediately instead of waiting for a timeout.
+ * A local "VPN" that captures only the traffic of the chosen apps; every other
+ * app keeps its normal connection. The Rust engine ({@link Native}) then:
+ *  - refuses every connection of apps whose internet is cut, at once;
+ *  - for apps that only have ads blocked, answers questions for ad servers with
+ *    "no such domain" and passes everything else on to the real internet.
  */
 public class BlockVpnService extends VpnService {
     static final String ACTION_STOP = "com.cutinternet.STOP";
     static volatile boolean running;
 
-    /** Closing this tells the current packet loop to finish. */
+    /** Closing this tells the current engine to finish. */
     private ParcelFileDescriptor stopSignal;
+    private ConnectivityManager.NetworkCallback dnsWatcher;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -37,27 +34,23 @@ public class BlockVpnService extends VpnService {
             return START_NOT_STICKY;
         }
 
-        Set<String> blocked = Prefs.blocked(this);
         Builder b = new Builder()
                 .setSession("Cut Internet")
+                .setMtu(1500)
                 .addAddress("10.111.222.1", 32)
                 .addAddress("fd00:1:2:3::1", 128)
                 .addDnsServer("10.111.222.2")
                 .addRoute("0.0.0.0", 0)
                 .addRoute("::", 0);
 
-        int added = 0;
-        for (String pkg : blocked) {
-            if (pkg.equals(getPackageName())) continue;
-            try {
-                b.addAllowedApplication(pkg);
-                added++;
-            } catch (PackageManager.NameNotFoundException ignored) {
-                // app was uninstalled
-            }
-        }
+        PackageManager pm = getPackageManager();
+        Set<Integer> cutUids = new HashSet<>(), adUids = new HashSet<>();
+        Set<String> ads = Prefs.adBlockSupported() ? Prefs.ads(this) : new HashSet<>();
+        for (String pkg : Prefs.blocked(this)) add(b, pm, pkg, cutUids);
+        for (String pkg : ads) add(b, pm, pkg, adUids);
+
         // With no app added, a VPN would capture *every* app, so don't start one.
-        if (added == 0) {
+        if (cutUids.isEmpty() && adUids.isEmpty()) {
             shutdown();
             return START_NOT_STICKY;
         }
@@ -76,51 +69,68 @@ public class BlockVpnService extends VpnService {
             shutdown();
             return START_NOT_STICKY;
         }
+        Native.cutUids = cutUids;
+        Native.adUids = adUids;
+        watchDns();
+
         stopWorker();
         stopSignal = pipe[1];
         ParcelFileDescriptor stopRead = pipe[0];
-        new Thread(() -> refuseAll(tun, stopRead), "cut-internet").start();
+        new Thread(() -> {
+            try {
+                Native.run(tun.getFd(), stopRead.getFd());
+            } finally {
+                close(tun);
+                close(stopRead);
+            }
+        }, "cut-internet").start();
 
         if (Prefs.mode(this).isEmpty()) Prefs.setMode(this, Prefs.MODE_MANUAL); // e.g. Always-on VPN
         running = true;
-        Notifier.show(this, added);
+        Notifier.show(this, cutUids.size(), adUids.size());
         return START_STICKY;
     }
 
-    /** Runs the Rust loop, counting each refused connection attempt per app. */
-    private void refuseAll(ParcelFileDescriptor tun, ParcelFileDescriptor stopRead) {
-        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
-        byte[] buf = new byte[65535 + Native.HDR];
+    private void add(Builder b, PackageManager pm, String pkg, Set<Integer> uids) {
+        if (pkg.equals(getPackageName())) return;
         try {
-            while (true) {
-                int n = Native.next(tun.getFd(), stopRead.getFd(), buf);
-                if (n < 0) break;
-                // Find the app while its connection still exists, then refuse it.
-                if (Build.VERSION.SDK_INT >= 29) count(cm, buf);
-                try {
-                    Os.write(tun.getFileDescriptor(), buf, Native.HDR, n - Native.HDR);
-                } catch (ErrnoException | java.io.InterruptedIOException ignored) { }
-            }
-        } finally {
-            close(tun);
-            close(stopRead);
+            int uid = pm.getApplicationInfo(pkg, 0).uid;
+            b.addAllowedApplication(pkg);
+            uids.add(uid);
+        } catch (PackageManager.NameNotFoundException ignored) {
+            // app was uninstalled
         }
     }
 
-    @android.annotation.TargetApi(29)
-    private static void count(ConnectivityManager cm, byte[] h) {
+    /**
+     * Keeps the engine told about the phone's real DNS servers. This app is not
+     * inside its own VPN, so its default network is the real Wi-Fi or mobile one.
+     */
+    private void watchDns() {
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        Native.cm = cm;
+        if (dnsWatcher != null) return;
         try {
-            int len = h[1] == 6 ? 16 : 4;
-            InetAddress app = InetAddress.getByAddress(Arrays.copyOfRange(h, 6, 6 + len));
-            InetAddress remote = InetAddress.getByAddress(Arrays.copyOfRange(h, 22, 22 + len));
-            int appPort = ((h[2] & 0xFF) << 8) | (h[3] & 0xFF);
-            int remotePort = ((h[4] & 0xFF) << 8) | (h[5] & 0xFF);
-            int uid = cm.getConnectionOwnerUid(h[0],
-                    new InetSocketAddress(app, appPort), new InetSocketAddress(remote, remotePort));
-            if (uid != Process.INVALID_UID) Stats.add(uid);
-        } catch (Exception ignored) {
-            // can't tell which app it was; it is still refused
+            Network n = cm.getActiveNetwork();
+            if (n != null) Native.setDns(cm.getLinkProperties(n));
+            dnsWatcher = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
+                    Native.setDns(lp);
+                }
+            };
+            cm.registerDefaultNetworkCallback(dnsWatcher);
+        } catch (RuntimeException e) {
+            dnsWatcher = null;
         }
+    }
+
+    private void stopWatchingDns() {
+        if (dnsWatcher == null) return;
+        try {
+            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(dnsWatcher);
+        } catch (RuntimeException ignored) { }
+        dnsWatcher = null;
     }
 
     private void stopWorker() {
@@ -130,6 +140,7 @@ public class BlockVpnService extends VpnService {
 
     private void shutdown() {
         stopWorker();
+        stopWatchingDns();
         running = false;
         Notifier.cancel(this);
         stopSelf();
@@ -150,6 +161,7 @@ public class BlockVpnService extends VpnService {
     @Override
     public void onDestroy() {
         stopWorker();
+        stopWatchingDns();
         running = false;
         Notifier.cancel(this);
         super.onDestroy();

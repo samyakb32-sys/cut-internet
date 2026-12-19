@@ -4,7 +4,7 @@ version = "1.0.0"
 edition = "2021"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
 [profile.release]
@@ -16,3 +16,8 @@ strip = true
 
 [dependencies]
 jni = { version = "0.21", default-features = false }
+ipstack = "1.1"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+
+[dev-dependencies]
+jni = { version = "0.21", default-features = false, features = ["invocation"] }

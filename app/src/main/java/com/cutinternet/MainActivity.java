@@ -20,7 +20,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -52,7 +51,8 @@ public class MainActivity extends Activity {
     private final List<App> shown = new ArrayList<>();
     private final Map<String, Drawable> icons = new HashMap<>();
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private Set<String> blocked;
+    private Set<String> blocked; // internet cut
+    private Set<String> ads;     // only ads blocked
     private Button toggle, scheduleBtn, pinBtn;
     private TextView status;
     private View root;
@@ -84,17 +84,11 @@ public class MainActivity extends Activity {
         status = findViewById(R.id.status);
         ListView list = findViewById(R.id.list);
         blocked = Prefs.blocked(this);
+        ads = Prefs.ads(this);
 
         adapter = new Adapter();
         list.setAdapter(adapter);
-        list.setOnItemClickListener((p, v, pos, id) -> {
-            String pkg = shown.get(pos).pkg;
-            if (!blocked.remove(pkg)) blocked.add(pkg);
-            Prefs.setBlocked(this, blocked);
-            adapter.notifyDataSetChanged();
-            Blocker.refreshApps(this); // apply the change now
-            refresh();
-        });
+        list.setOnItemClickListener((p, v, pos, id) -> chooseMode(shown.get(pos)));
 
         toggle.setOnClickListener(v -> {
             if (BlockVpnService.running) {
@@ -164,6 +158,50 @@ public class MainActivity extends Activity {
         }
         handler.removeCallbacks(ticker);
         handler.post(ticker);
+    }
+
+    // ------------------------------------------------------- per-app choice
+
+    private static final int NORMAL = 0, ADS = 1, CUT = 2;
+
+    private int modeOf(String pkg) {
+        if (blocked.contains(pkg)) return CUT;
+        if (ads.contains(pkg) && Prefs.adBlockSupported()) return ADS;
+        return NORMAL;
+    }
+
+    private void chooseMode(App a) {
+        String[] names;
+        int[] modes;
+        if (Prefs.adBlockSupported()) {
+            names = new String[]{"Normal internet", "Block ads only", "Cut internet"};
+            modes = new int[]{NORMAL, ADS, CUT};
+        } else {
+            names = new String[]{"Normal internet", "Cut internet"};
+            modes = new int[]{NORMAL, CUT};
+        }
+        int current = modeOf(a.pkg), checked = 0;
+        for (int i = 0; i < modes.length; i++) if (modes[i] == current) checked = i;
+        new AlertDialog.Builder(this)
+                .setTitle(a.label)
+                .setSingleChoiceItems(names, checked, (d, which) -> {
+                    setMode(a.pkg, modes[which]);
+                    d.dismiss();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void setMode(String pkg, int mode) {
+        blocked.remove(pkg);
+        ads.remove(pkg);
+        if (mode == CUT) blocked.add(pkg);
+        if (mode == ADS) ads.add(pkg);
+        Prefs.setBlocked(this, blocked);
+        Prefs.setAds(this, ads);
+        adapter.notifyDataSetChanged();
+        Blocker.refreshApps(this); // apply the change now
+        refresh();
     }
 
     // ---------------------------------------------------------------- PIN
@@ -252,7 +290,7 @@ public class MainActivity extends Activity {
         String[] names = {"15 minutes", "30 minutes", "1 hour", "2 hours", "4 hours", "8 hours"};
         int[] minutes = {15, 30, 60, 120, 240, 480};
         new AlertDialog.Builder(this)
-                .setTitle("Block the ticked apps for…")
+                .setTitle("Block the chosen apps for…")
                 .setItems(names, (d, which) -> withVpnPermission(() -> {
                     Prefs.setTimerEnd(this, System.currentTimeMillis() + minutes[which] * 60_000L);
                     if (!Blocker.start(this, Prefs.MODE_TIMER)) Prefs.setTimerEnd(this, 0);
@@ -267,7 +305,7 @@ public class MainActivity extends Activity {
         }
         new AlertDialog.Builder(this)
                 .setTitle("Daily schedule")
-                .setMessage("Every day from " + scheduleText() + " the ticked apps lose internet.")
+                .setMessage("Every day from " + scheduleText() + " the chosen apps are blocked.")
                 .setPositiveButton("Change times", (d, w) -> pickSchedule())
                 .setNegativeButton("Turn off", (d, w) -> {
                     Prefs.setSchedule(this, false, Prefs.scheduleStart(this), Prefs.scheduleEnd(this));
@@ -324,8 +362,9 @@ public class MainActivity extends Activity {
 
     /** Runs {@code then} once the VPN (and, if possible, notification) permission is in place. */
     private void withVpnPermission(Runnable then) {
-        if (blocked.isEmpty()) {
-            Toast.makeText(this, "Tick at least one app first", Toast.LENGTH_SHORT).show();
+        if (!Prefs.anyApps(this)) {
+            Toast.makeText(this, "Choose at least one app first (tap it in the list)",
+                    Toast.LENGTH_SHORT).show();
             return;
         }
         if (Build.VERSION.SDK_INT >= 33
@@ -397,14 +436,18 @@ public class MainActivity extends Activity {
         pinBtn.setText(PinLock.isSet(this) ? "PIN: on" : "PIN");
         if (all.isEmpty()) return;
 
-        int n = blocked.size();
+        int nCut = blocked.size(), nAds = Prefs.adBlockSupported() ? ads.size() : 0;
         String text;
         if (on) {
-            text = "ON: internet is cut for " + n + " app" + (n == 1 ? "" : "s");
+            text = "ON: " + Notifier.summary(nCut, nAds);
             String until = Notifier.until(this);
             text += until != null ? " until " + until + "." : ".";
+            int adsStopped = Stats.adsTotal();
+            if (nAds > 0) text += "\nAds stopped so far: " + adsStopped + ".";
+        } else if (nCut + nAds == 0) {
+            text = "OFF: tap an app to cut its internet or block its ads.";
         } else {
-            text = "OFF: tick apps, then press Start. (" + n + " selected)";
+            text = "OFF: press Start. (" + Notifier.summary(nCut, nAds) + ")";
         }
         if (Prefs.scheduleOn(this)) text += "\nSchedule: every day " + scheduleText() + ".";
         status.setText(text);
@@ -427,12 +470,26 @@ public class MainActivity extends Activity {
             }
             ((ImageView) v.findViewById(R.id.icon)).setImageDrawable(icon);
             ((TextView) v.findViewById(R.id.name)).setText(a.label);
-            ((CheckBox) v.findViewById(R.id.check)).setChecked(blocked.contains(a.pkg));
-
-            int tries = Stats.get(a.uid);
+            int mode = modeOf(a.pkg);
+            TextView tag = v.findViewById(R.id.tag);
             TextView count = v.findViewById(R.id.count);
-            count.setVisibility(tries > 0 ? View.VISIBLE : View.GONE);
-            count.setText(tries + (tries == 1 ? " try blocked" : " tries blocked"));
+            String line = null;
+            if (mode == CUT) {
+                tag.setText("CUT");
+                tag.setBackgroundColor(0xFFD32F2F);
+                int n = Stats.tries(a.uid);
+                if (n > 0) line = n + (n == 1 ? " try blocked" : " tries blocked");
+                count.setTextColor(0xFFD32F2F);
+            } else if (mode == ADS) {
+                tag.setText("NO ADS");
+                tag.setBackgroundColor(0xFF1565C0);
+                int n = Stats.ads(a.uid);
+                line = n + (n == 1 ? " ad stopped" : " ads stopped");
+                count.setTextColor(0xFF1565C0);
+            }
+            tag.setVisibility(mode == NORMAL ? View.GONE : View.VISIBLE);
+            count.setVisibility(line != null ? View.VISIBLE : View.GONE);
+            count.setText(line);
             return v;
         }
     }

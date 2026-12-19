@@ -16,14 +16,14 @@ final class Notifier {
 
     private Notifier() { }
 
-    static void show(Context c, int apps) {
+    static void show(Context c, int cut, int ads) {
         NotificationManager nm = c.getSystemService(NotificationManager.class);
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(new NotificationChannel(
                     CHANNEL, "Blocking on", NotificationManager.IMPORTANCE_LOW));
         }
 
-        String text = "Internet cut for " + apps + " app" + (apps == 1 ? "" : "s");
+        String text = summary(cut, ads);
         String until = until(c);
         if (until != null) text += " · until " + until;
 
@@ -48,6 +48,20 @@ final class Notifier {
             nm.notify(ID, b.build());
         } catch (SecurityException ignored) { // notifications not allowed
         }
+    }
+
+    /** "Internet cut for 2 apps, ads blocked in 1 app". */
+    static String summary(int cut, int ads) {
+        StringBuilder sb = new StringBuilder();
+        if (cut > 0) sb.append("Internet cut for ").append(apps(cut));
+        if (ads > 0) {
+            sb.append(sb.length() > 0 ? ", ads" : "Ads").append(" blocked in ").append(apps(ads));
+        }
+        return sb.toString();
+    }
+
+    private static String apps(int n) {
+        return n + (n == 1 ? " app" : " apps");
     }
 
     static void cancel(Context c) {
