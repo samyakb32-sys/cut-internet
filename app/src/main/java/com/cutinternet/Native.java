@@ -31,10 +31,17 @@ final class Native {
     private Native() { }
 
     /**
-     * Runs the engine on the VPN tunnel. Blocks until the writing end of the
-     * stop pipe is closed or the tunnel goes away.
+     * The tunnel's MTU. The tunnel ends inside the phone, so big packets are
+     * safe, and they halve the engine's CPU use per megabyte compared to 1500.
      */
-    static native void run(int tunFd, int stopFd);
+    static final int MTU = 9000;
+
+    /**
+     * Runs the engine on the VPN tunnel. Blocks until the writing end of the
+     * stop pipe is closed or the tunnel goes away. {@code anyCut}: whether any
+     * app's internet is cut (if not, only ad lookups need the app found).
+     */
+    static native void run(int tunFd, int stopFd, int mtu, boolean anyCut);
 
     static void setDns(LinkProperties lp) {
         StringBuilder sb = new StringBuilder();

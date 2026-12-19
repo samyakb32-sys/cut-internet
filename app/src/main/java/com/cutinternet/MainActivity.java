@@ -30,10 +30,8 @@ import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 
 public class MainActivity extends Activity {
@@ -49,7 +47,8 @@ public class MainActivity extends Activity {
 
     private final List<App> all = new ArrayList<>();
     private final List<App> shown = new ArrayList<>();
-    private final Map<String, Drawable> icons = new HashMap<>();
+    /** Recently shown app icons; bounded so a long app list can't hog memory. */
+    private final android.util.LruCache<String, Drawable> icons = new android.util.LruCache<>(80);
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Set<String> blocked; // internet cut
     private Set<String> ads;     // only ads blocked
@@ -65,10 +64,20 @@ public class MainActivity extends Activity {
     private Runnable afterVpnPermission;
     private AlertDialog pinDialog;
 
+    private int shownStats = -1;
+    private boolean shownRunning;
+
+    /** Keeps the counts live, redrawing only when something changed. */
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
-            adapter.notifyDataSetChanged(); // live "tries blocked" counts
-            refresh();
+            int v = Stats.version();
+            boolean on = BlockVpnService.running;
+            if (v != shownStats || on != shownRunning) {
+                shownStats = v;
+                shownRunning = on;
+                adapter.notifyDataSetChanged();
+                refresh();
+            }
             handler.postDelayed(this, 2000);
         }
     };
@@ -156,6 +165,7 @@ public class MainActivity extends Activity {
             getIntent().removeExtra(EXTRA_STOP); // don't stop again after a rotation
             Blocker.stop(this);
         }
+        shownStats = -1; // redraw once now
         handler.removeCallbacks(ticker);
         handler.post(ticker);
     }

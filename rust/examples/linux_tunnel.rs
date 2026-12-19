@@ -30,7 +30,9 @@ struct TestHost {
 impl Host for TestHost {
     fn classify(&mut self, flow: &Flow) -> (i32, Verdict) {
         let v = if flow.dst.port() == 81 { Verdict::Refuse } else { Verdict::Forward };
-        eprintln!("classify {:?} {} -> {} : {:?}", flow.proto, flow.src, flow.dst, v);
+        if std::env::var_os("QUIET").is_none() {
+            eprintln!("classify {:?} {} -> {} : {:?}", flow.proto, flow.src, flow.dst, v);
+        }
         (1000, v)
     }
     fn ad_blocked(&mut self, uid: i32) {
@@ -54,5 +56,8 @@ fn main() {
     let mut p = [0 as c_int; 2];
     unsafe { pipe(p.as_mut_ptr()) };
     eprintln!("engine running on {name}");
-    engine::run(fd, p[0], TestHost { dns }); // runs until killed
+    let mtu = std::env::var("MTU").ok().and_then(|m| m.parse().ok()).unwrap_or(1500);
+    let any_cut = std::env::var("ANY_CUT").map_or(true, |v| v != "0");
+    let cfg = engine::Config { mtu, any_cut };
+    engine::run(fd, p[0], cfg, TestHost { dns }); // runs until killed
 }

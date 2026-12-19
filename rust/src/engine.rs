@@ -30,7 +30,15 @@ use crate::packet::{self, Flow, TCP, UDP};
 
 /// The DNS server address given to apps in the VPN.
 pub const FAKE_DNS: Ipv4Addr = Ipv4Addr::new(10, 111, 222, 2);
-pub const MTU: u16 = 1500;
+
+pub struct Config {
+    /// The tunnel's MTU. The tunnel ends inside the phone, so a large MTU is
+    /// safe, and fewer, bigger packets mean much less work per byte.
+    pub mtu: u16,
+    /// Whether any app has its internet cut. If not, the app behind a DNS
+    /// question only needs to be looked up when it asks for an ad server.
+    pub any_cut: bool,
+}
 
 const TCP_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
 const UDP_IDLE: Duration = Duration::from_secs(2 * 60);
@@ -118,18 +126,18 @@ struct FlowState {
 }
 
 /// Runs until `stop` becomes readable (its writer was closed) or the tunnel fails.
-pub fn run<H: Host>(tun: RawFd, stop: RawFd, host: H) {
+pub fn run<H: Host>(tun: RawFd, stop: RawFd, cfg: Config, host: H) {
     set_nonblocking(tun);
     set_nonblocking(stop);
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(_) => return,
     };
-    let _ = rt.block_on(main_loop(tun, stop, host));
+    let _ = rt.block_on(main_loop(tun, stop, cfg, host));
     // Dropping the runtime closes every forwarded connection.
 }
 
-async fn main_loop<H: Host>(tun: RawFd, stop: RawFd, mut host: H) -> io::Result<()> {
+async fn main_loop<H: Host>(tun: RawFd, stop: RawFd, conf: Config, mut host: H) -> io::Result<()> {
     // SAFETY: the caller keeps both descriptors open until `run` returns,
     // and these AsyncFds are dropped before that.
     let tun_fd = unsafe { AsyncFd::register_with_interest(Fd(tun), Interest::READABLE) }
@@ -139,7 +147,7 @@ async fn main_loop<H: Host>(tun: RawFd, stop: RawFd, mut host: H) -> io::Result<
 
     let (to_stack, stack_rx) = mpsc::unbounded_channel();
     let mut cfg = IpStackConfig::default();
-    cfg.mtu_unchecked(MTU);
+    cfg.mtu_unchecked(conf.mtu);
     cfg.udp_timeout(Duration::from_secs(60));
     let mut stack = IpStack::new(cfg, StackDevice { rx: stack_rx, tun });
 
@@ -180,14 +188,21 @@ async fn main_loop<H: Host>(tun: RawFd, stop: RawFd, mut host: H) -> io::Result<
 
                     // DNS questions (to any server).
                     if flow.proto == UDP && flow.dst.port() == 53 {
-                        let (uid, v) = host.classify(&flow);
-                        if v == Verdict::Refuse {
-                            refuse(tun, pkt, &mut out);
-                            continue;
+                        // With no cut apps, nobody's DNS is refused: skip the
+                        // lookup of which app asked unless it is for an ad.
+                        let mut uid = None;
+                        if conf.any_cut {
+                            let (u, v) = host.classify(&flow);
+                            if v == Verdict::Refuse {
+                                refuse(tun, pkt, &mut out);
+                                continue;
+                            }
+                            uid = Some(u);
                         }
                         let payload = &pkt[info.l4 + 8..info.end];
                         match packet::dns_question(payload) {
                             Some(name) if ads.is_ad(&name) => {
+                                let uid = uid.unwrap_or_else(|| host.classify(&flow).0);
                                 host.ad_blocked(uid);
                                 refuse(tun, pkt, &mut out); // "no such domain"
                             }
@@ -205,7 +220,14 @@ async fn main_loop<H: Host>(tun: RawFd, stop: RawFd, mut host: H) -> io::Result<
 
                     let verdict = if flow.proto == TCP {
                         if info.syn {
-                            let (_, v) = host.classify(&flow);
+                            // Our DNS address only answers plain DNS. Refusing the rest
+                            // (e.g. Private DNS on port 853) makes Android fall back to
+                            // plain DNS, which is where ads are filtered.
+                            let v = if flow.dst.ip() == IpAddr::V4(FAKE_DNS) && flow.dst.port() != 53 {
+                                Verdict::Refuse
+                            } else {
+                                host.classify(&flow).1
+                            };
                             let v = if v == Verdict::Forward { v } else { Verdict::Refuse };
                             if v == Verdict::Forward {
                                 flows.insert(flow, FlowState { verdict: v, last: now });
@@ -285,15 +307,17 @@ async fn forward_dns(tun: RawFd, flow: Flow, query: Vec<u8>, mut servers: Vec<Ip
 async fn forward_tcp(mut app: ipstack::IpStackTcpStream, dns: Arc<Mutex<Vec<IpAddr>>>) {
     let mut dst = app.peer_addr();
     if dst.ip() == IpAddr::V4(FAKE_DNS) {
-        // DNS over TCP to our DNS address: send it to a real DNS server.
+        // DNS over TCP (port 53, checked before) to our DNS address: send it
+        // to a real DNS server.
         let Some(server) = dns.lock().unwrap().first().copied() else { return };
-        dst = SocketAddr::new(server, dst.port());
+        dst = SocketAddr::new(server, 53);
     }
     let Ok(Ok(mut net)) = timeout(Duration::from_secs(15), TcpStream::connect(dst)).await else {
         return; // dropping `app` resets the app's connection
     };
     let _ = net.set_nodelay(true);
-    let _ = tokio::io::copy_bidirectional(&mut app, &mut net).await;
+    // Big buffers: fewer wake-ups and system calls per megabyte.
+    let _ = tokio::io::copy_bidirectional_with_sizes(&mut app, &mut net, 64 * 1024, 64 * 1024).await;
     let _ = net.shutdown().await;
     let _ = app.shutdown().await;
 }

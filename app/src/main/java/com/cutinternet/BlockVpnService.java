@@ -36,18 +36,28 @@ public class BlockVpnService extends VpnService {
 
         Builder b = new Builder()
                 .setSession("Cut Internet")
-                .setMtu(1500)
+                .setMtu(Native.MTU)
                 .addAddress("10.111.222.1", 32)
                 .addAddress("fd00:1:2:3::1", 128)
-                .addDnsServer("10.111.222.2")
-                .addRoute("0.0.0.0", 0)
-                .addRoute("::", 0);
+                .addDnsServer("10.111.222.2");
 
         PackageManager pm = getPackageManager();
         Set<Integer> cutUids = new HashSet<>(), adUids = new HashSet<>();
         Set<String> ads = Prefs.adBlockSupported() ? Prefs.ads(this) : new HashSet<>();
         for (String pkg : Prefs.blocked(this)) add(b, pm, pkg, cutUids);
         for (String pkg : ads) add(b, pm, pkg, adUids);
+
+        if (cutUids.isEmpty()) {
+            // Only ad blocking: send just the apps' DNS questions through the
+            // tunnel. Everything else goes straight to the internet, so the
+            // engine has almost nothing to do.
+            b.addRoute("10.111.222.2", 32);
+        } else {
+            // Cut apps need all their traffic in the tunnel (and then so do the
+            // ad-blocked apps, whose other traffic the engine passes on).
+            b.addRoute("0.0.0.0", 0);
+            b.addRoute("::", 0);
+        }
 
         // With no app added, a VPN would capture *every* app, so don't start one.
         if (cutUids.isEmpty() && adUids.isEmpty()) {
@@ -76,9 +86,10 @@ public class BlockVpnService extends VpnService {
         stopWorker();
         stopSignal = pipe[1];
         ParcelFileDescriptor stopRead = pipe[0];
+        boolean anyCut = !cutUids.isEmpty();
         new Thread(() -> {
             try {
-                Native.run(tun.getFd(), stopRead.getFd());
+                Native.run(tun.getFd(), stopRead.getFd(), Native.MTU, anyCut);
             } finally {
                 close(tun);
                 close(stopRead);

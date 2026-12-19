@@ -88,14 +88,17 @@ impl Host for JavaHost<'_, '_> {
     }
 }
 
-/// `static native void Native.run(int tunFd, int stopFd)`: blocks until the
-/// writing end of the stop pipe is closed or the tunnel goes away.
+/// `static native void Native.run(int tunFd, int stopFd, int mtu, boolean anyCut)`:
+/// blocks until the writing end of the stop pipe is closed or the tunnel goes away.
 #[no_mangle]
 pub extern "system" fn Java_com_cutinternet_Native_run(
     env: JNIEnv,
     class: JClass,
     tun: c_int,
     stop: c_int,
+    mtu: c_int,
+    any_cut: jni::sys::jboolean,
 ) {
-    engine::run(tun, stop, JavaHost { env, class });
+    let cfg = engine::Config { mtu: mtu.clamp(1280, 65535) as u16, any_cut: any_cut != 0 };
+    engine::run(tun, stop, cfg, JavaHost { env, class });
 }

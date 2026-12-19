@@ -37,5 +37,6 @@ fn main() {
     let class = env.find_class("com/cutinternet/Native").unwrap();
     eprintln!("engine (via JNI) running on {name}");
     // Same entry point the app calls.
-    cutnet::Java_com_cutinternet_Native_run(unsafe { env.unsafe_clone() }, class, fd, p[0]);
+    let mtu = std::env::var("MTU").ok().and_then(|m| m.parse().ok()).unwrap_or(1500);
+    cutnet::Java_com_cutinternet_Native_run(unsafe { env.unsafe_clone() }, class, fd, p[0], mtu, 1);
 }
