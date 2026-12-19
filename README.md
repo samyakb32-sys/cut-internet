@@ -2,9 +2,11 @@
 
 A tiny Android app that cuts the internet for the apps you choose. No root needed.
 
+## ⬇️ [Download CutInternet.apk](https://github.com/samyakb32-sys/cut-internet/raw/claude/quirky-galileo-uzl0sa/CutInternet.apk)
+
 ## Install
 
-1. Download `CutInternet.apk` from this repository onto your phone.
+1. Open the download link above on your phone.
 2. Open it and allow "Install unknown apps" when Android asks.
 
 ## Use
